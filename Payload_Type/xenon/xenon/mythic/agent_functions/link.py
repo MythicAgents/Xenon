@@ -37,9 +37,9 @@ class LinkArguments(TaskArguments):
                 ]
             ),
             CommandParameter(
-                name="tcp_port",
-                display_name="TCP Port",
-                cli_name="TCP Port",
+                name="port",
+                display_name="Port",
+                cli_name="Port",
                 type=ParameterType.Number, 
                 description="TCP port to connect to.",
                 parameter_group_info=[
@@ -121,23 +121,23 @@ class LinkCommand(CommandBase):
             # Don't send these
             taskData.args.remove_arg("target")
             taskData.args.remove_arg("named_pipe")
-            taskData.args.remove_arg("tcp_port")
+            taskData.args.remove_arg("port")
         else:
             target = taskData.args.get_arg("target")
-            tcp_port = taskData.args.get_arg("tcp_port")
+            port = taskData.args.get_arg("port")
             
             taskData.args.remove_arg("target")
             taskData.args.remove_arg("named_pipe")
-            taskData.args.remove_arg("tcp_port")
+            taskData.args.remove_arg("port")
             
             taskData.args.add_arg("type", 2, ParameterType.Number)
             taskData.args.add_arg("target", target)
-            taskData.args.add_arg("tcp_port", tcp_port, ParameterType.Number)
+            taskData.args.add_arg("port", port, ParameterType.Number)
             
             # Set display parameters
             response.DisplayParams = "{} {}".format(
                 taskData.args.get_arg("target"),
-                taskData.args.get_arg("tcp_port")
+                taskData.args.get_arg("port")
             )
 
         logging.info(f"Arguments: {taskData.args}")
