@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include "Parser.h"
 #include "Config.h"
+#include "StreamQueue.h"
 
 #ifdef INCLUDE_CMD_RPORTFWD
 
@@ -24,6 +25,8 @@ typedef struct _RPORTFWD_CONN {
     UINT32  Port;
     SOCKET  Socket;
     BOOL    Connected;
+    BOOL    ShouldExit;
+    STREAM_QUEUE Pending;
     struct _RPORTFWD_CONN* Next;
 } RPORTFWD_CONN, *PRPORTFWD_CONN;
 

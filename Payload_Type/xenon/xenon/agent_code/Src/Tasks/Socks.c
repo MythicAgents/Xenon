@@ -1,3 +1,10 @@
+/* Asynchronous GetAddrInfoExW requires Windows 8 / Server 2012 or later.
+ * Set the minimum before headers choose their older toolchain defaults. */
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+
 #include "Tasks/Socks.h"
 
 #include <windows.h>
@@ -64,173 +71,165 @@ PSOCKS_CONN SocksFindConnection(UINT32 serverId)
 }
 
 
-/**
- * @brief Create a new SOCKS connection to target
- * 
- * @param[in] serverId Mythic's connection identifier
- * @param[in] targetIp Target IP address as string
- * @param[in] targetPort Target port number
- * @return PSOCKS_CONN Pointer to new connection or NULL on failure
- */
+/* These Windows 8 exports are absent from some MinGW header versions. */
+WINSOCK_API_LINKAGE INT WSAAPI GetAddrInfoExCancel(LPHANDLE handle);
+WINSOCK_API_LINKAGE INT WSAAPI GetAddrInfoExOverlappedResult(LPOVERLAPPED overlapped);
+
+typedef struct _SOCKS_RESOLVER {
+    OVERLAPPED Overlapped;
+    HANDLE CancelHandle;
+    PADDRINFOEXW Result;
+    ADDRINFOEXW Hints;
+    WCHAR Name[256];
+    BOOL Pending;
+    BOOL Cancelled;
+} SOCKS_RESOLVER, *PSOCKS_RESOLVER;
+
+static UINT32 SocksResolverCount = 0;
+
+/* Cancellation is asynchronous. Retain every API-owned address until its
+ * completion event is observed, including when the SOCKS client has gone. */
+static BOOL SocksReleaseResolver(PSOCKS_CONN conn, BOOL cancel)
+{
+    PSOCKS_RESOLVER query = (PSOCKS_RESOLVER)conn->Resolver;
+    if (!query) return TRUE;
+    if (query->Pending)
+    {
+        if (cancel && !query->Cancelled)
+        {
+            query->Cancelled = TRUE;
+            GetAddrInfoExCancel(&query->CancelHandle);
+        }
+        if (WaitForSingleObject(query->Overlapped.hEvent, 0) != WAIT_OBJECT_0)
+            return FALSE;
+    }
+    if (query->Result) FreeAddrInfoExW(query->Result);
+    if (query->Overlapped.hEvent) CloseHandle(query->Overlapped.hEvent);
+    LocalFree(query);
+    conn->Resolver = NULL;
+    SocksResolverCount--;
+    return TRUE;
+}
+
+static VOID SocksConnected(PSOCKS_CONN conn)
+{
+    BYTE reply[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+    conn->Connecting = FALSE;
+    conn->Connected = TRUE;
+    SocksSendResponse(conn->ServerId, reply, sizeof(reply), FALSE);
+}
+
+static BOOL SocksBeginConnect(PSOCKS_CONN conn, struct sockaddr_in *address)
+{
+    address->sin_port = htons(conn->TargetPort);
+    conn->ConnectStarted = GetTickCount();
+    if (connect(conn->Socket, (struct sockaddr*)address, sizeof(*address)) == 0)
+    {
+        SocksConnected(conn);
+        return TRUE;
+    }
+    if (WSAGetLastError() != WSAEWOULDBLOCK) return FALSE;
+    conn->Connecting = TRUE;
+    return TRUE;
+}
+
+/* Never wait on a DNS provider or a TCP handshake in the task/pump thread.
+ * Return 0 while pending, 1 when connected, or -1 on failure/deadline. */
+static int SocksPollConnect(PSOCKS_CONN conn)
+{
+    PSOCKS_RESOLVER query = (PSOCKS_RESOLVER)conn->Resolver;
+    if (query)
+    {
+        struct sockaddr_in address = {0};
+        PADDRINFOEXW result = NULL;
+        if (query->Pending &&
+            WaitForSingleObject(query->Overlapped.hEvent, 0) != WAIT_OBJECT_0)
+            return (DWORD)(GetTickCount() - conn->ConnectStarted) >=
+                SOCKS_DNS_TIMEOUT_SEC * 1000u ? -1 : 0;
+        INT status = query->Pending ? GetAddrInfoExOverlappedResult(&query->Overlapped) : 0;
+        if (status == 0)
+        {
+            for (result = query->Result; result; result = result->ai_next)
+                if (result->ai_family == AF_INET && result->ai_addr &&
+                    result->ai_addrlen >= sizeof(address)) break;
+            if (result) memcpy(&address, result->ai_addr, sizeof(address));
+        }
+        BOOL resolved = result != NULL;
+        SocksReleaseResolver(conn, FALSE);
+        if (!resolved || !SocksBeginConnect(conn, &address)) return -1;
+    }
+    if (conn->Connecting)
+    {
+        fd_set writeSet, errorSet;
+        struct timeval timeout = {0};
+        FD_ZERO(&writeSet); FD_ZERO(&errorSet);
+        FD_SET(conn->Socket, &writeSet); FD_SET(conn->Socket, &errorSet);
+        int ready = select(0, NULL, &writeSet, &errorSet, &timeout);
+        if (ready == SOCKET_ERROR) return -1;
+        if (ready == 0)
+            return (DWORD)(GetTickCount() - conn->ConnectStarted) >=
+                SOCKS_CONNECT_TIMEOUT_SEC * 1000u ? -1 : 0;
+        int error = 0, length = sizeof(error);
+        if (FD_ISSET(conn->Socket, &errorSet) || !FD_ISSET(conn->Socket, &writeSet) ||
+            getsockopt(conn->Socket, SOL_SOCKET, SO_ERROR, (char*)&error, &length) == SOCKET_ERROR || error)
+            return -1;
+        SocksConnected(conn);
+    }
+    return conn->Connected ? 1 : -1;
+}
+
 PSOCKS_CONN SocksConnect(UINT32 serverId, PCHAR targetIp, UINT16 targetPort)
 {
+    WSADATA wsaData;
+    u_long mode = 1;
+    struct sockaddr_in address = {0};
     PSOCKS_CONN conn = NULL;
-    SOCKET      sock = INVALID_SOCKET;
-    WSADATA     wsaData;
-    u_long      mode = 1;  // Non-blocking mode
-    DWORD       status = 0;
-
-    _dbg("[SOCKS] Connecting to %s:%d (server_id: %u)", targetIp, targetPort, serverId);
-
-    /* Initialize Winsock if needed */
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
-    {
-        status = WSAGetLastError();
-        _err("[SOCKS] WSAStartup failed: %d", status);
-        return NULL;
-    }
-
-    /* Create socket */
-    sock = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
-    if (sock == INVALID_SOCKET)
-    {
-        status = WSAGetLastError();
-        _err("[SOCKS] WSASocketA failed: %d", status);
-        return NULL;
-    }
-
-    /* Resolve hostname/IP */
-    struct sockaddr_in serverAddr;
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(targetPort);
-    
-    /* Try to parse as IP address first */
-    serverAddr.sin_addr.s_addr = inet_addr(targetIp);
-    if (serverAddr.sin_addr.s_addr == INADDR_NONE)
-    {
-        /* Try DNS resolution */
-        struct hostent* host = gethostbyname(targetIp);
-        if (host == NULL)
-        {
-            status = WSAGetLastError();
-            _err("[SOCKS] Cannot resolve hostname: %s", targetIp);
-            closesocket(sock);
-            return NULL;
-        }
-        memcpy(&serverAddr.sin_addr, host->h_addr_list[0], host->h_length);
-    }
-
-    /* Set non-blocking mode BEFORE connect for timeout support */
-    if (ioctlsocket(sock, FIONBIO, &mode) == SOCKET_ERROR)
-    {
-        status = WSAGetLastError();
-        _err("[SOCKS] ioctlsocket failed: %d", status);
-        closesocket(sock);
-        return NULL;
-    }
-
-    /* Non-blocking connect - will return immediately with WSAEWOULDBLOCK */
-    if (connect(sock, (struct sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR)
-    {
-        status = WSAGetLastError();
-        if (status != WSAEWOULDBLOCK)
-        {
-            _err("[SOCKS] Connect failed immediately: %d", status);
-            closesocket(sock);
-            return NULL;
-        }
-        
-        /* Connection in progress - use select() to wait with timeout */
-        fd_set writeSet, errorSet;
-        struct timeval timeout;
-        
-        FD_ZERO(&writeSet);
-        FD_ZERO(&errorSet);
-        FD_SET(sock, &writeSet);
-        FD_SET(sock, &errorSet);
-        
-        timeout.tv_sec = SOCKS_CONNECT_TIMEOUT_SEC;
-        timeout.tv_usec = 0;
-        
-        int selectResult = select(0, NULL, &writeSet, &errorSet, &timeout);
-        
-        if (selectResult == 0)
-        {
-            /* Timeout - connection took too long */
-            _err("[SOCKS] Connect timeout after %d seconds", SOCKS_CONNECT_TIMEOUT_SEC);
-            closesocket(sock);
-            return NULL;
-        }
-        else if (selectResult == SOCKET_ERROR)
-        {
-            status = WSAGetLastError();
-            _err("[SOCKS] select() failed: %d", status);
-            closesocket(sock);
-            return NULL;
-        }
-        
-        /* Check if connection succeeded or failed */
-        if (FD_ISSET(sock, &errorSet))
-        {
-            int error = 0;
-            int len = sizeof(error);
-            getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&error, &len);
-            _err("[SOCKS] Connect failed: %d", error);
-            closesocket(sock);
-            return NULL;
-        }
-        
-        if (!FD_ISSET(sock, &writeSet))
-        {
-            _err("[SOCKS] Connect failed: socket not writable");
-            closesocket(sock);
-            return NULL;
-        }
-        
-        /* Double-check for socket errors */
-        int error = 0;
-        int len = sizeof(error);
-        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&error, &len) == SOCKET_ERROR || error != 0)
-        {
-            _err("[SOCKS] Connect failed with error: %d", error);
-            closesocket(sock);
-            return NULL;
-        }
-    }
-
-    _dbg("[SOCKS] Connected successfully to %s:%d", targetIp, targetPort);
-
-    /* Allocate connection structure */
-    conn = (PSOCKS_CONN)LocalAlloc(LPTR, sizeof(SOCKS_CONN));
-    if (conn == NULL)
-    {
-        _err("[SOCKS] Failed to allocate SOCKS_CONN");
-        closesocket(sock);
-        return NULL;
-    }
-
+    UINT32 pending = 0;
+    for (conn = (PSOCKS_CONN)xenonConfig->SocksConnections; conn; conn = conn->Next)
+        if (!conn->Connected && ++pending >= SOCKS_MAX_CONNECTING) return NULL;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return NULL;
+    conn = (PSOCKS_CONN)LocalAlloc(LPTR, sizeof(*conn));
+    if (!conn) return NULL;
+    conn->Socket = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
     conn->ServerId = serverId;
-    conn->Socket = sock;
-    conn->Connected = TRUE;
-    conn->ShouldExit = FALSE;
-    conn->Next = NULL;
-
-    /* Add to linked list */
-    if (xenonConfig->SocksConnections == NULL)
+    conn->TargetPort = targetPort;
+    conn->ConnectStarted = GetTickCount();
+    if (conn->Socket == INVALID_SOCKET ||
+        ioctlsocket(conn->Socket, FIONBIO, &mode) == SOCKET_ERROR) goto FAILED;
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = inet_addr(targetIp);
+    if (address.sin_addr.s_addr != INADDR_NONE)
     {
-        xenonConfig->SocksConnections = conn;
+        if (!SocksBeginConnect(conn, &address)) goto FAILED;
     }
     else
     {
-        PSOCKS_CONN current = (PSOCKS_CONN)xenonConfig->SocksConnections;
-        while (current->Next != NULL)
-        {
-            current = current->Next;
-        }
-        current->Next = conn;
+        if (SocksResolverCount >= SOCKS_MAX_RESOLVERS) goto FAILED;
+        PSOCKS_RESOLVER query = (PSOCKS_RESOLVER)LocalAlloc(LPTR, sizeof(*query));
+        if (!query) goto FAILED;
+        conn->Resolver = query;
+        SocksResolverCount++;
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, targetIp, -1,
+                                 query->Name, sizeof(query->Name) / sizeof(WCHAR))) goto FAILED;
+        query->Overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!query->Overlapped.hEvent) goto FAILED;
+        query->Hints.ai_family = AF_INET;
+        query->Hints.ai_socktype = SOCK_STREAM;
+        query->Hints.ai_protocol = IPPROTO_TCP;
+        INT status = GetAddrInfoExW(query->Name, NULL, NS_DNS, NULL,
+                                    &query->Hints, &query->Result, NULL,
+                                    &query->Overlapped, NULL, &query->CancelHandle);
+        query->Pending = status == WSA_IO_PENDING;
+        if (status != 0 && !query->Pending) goto FAILED;
     }
-
+    conn->Next = (PSOCKS_CONN)xenonConfig->SocksConnections;
+    xenonConfig->SocksConnections = conn;
     return conn;
+FAILED:
+    SocksReleaseResolver(conn, TRUE);
+    if (conn->Socket != INVALID_SOCKET) closesocket(conn->Socket);
+    LocalFree(conn);
+    return NULL;
 }
 
 
@@ -250,13 +249,17 @@ BOOL SocksRemove(UINT32 serverId)
         if (current->ServerId == serverId)
         {
             _dbg("[SOCKS] Removing connection server_id: %u", serverId);
+            current->ShouldExit = TRUE;
 
             /* Close socket */
             if (current->Socket != INVALID_SOCKET)
             {
                 shutdown(current->Socket, SD_BOTH);
                 closesocket(current->Socket);
+                current->Socket = INVALID_SOCKET;
             }
+            StreamClear(&current->Pending);
+            if (!SocksReleaseResolver(current, TRUE)) return TRUE;
 
             /* Update linked list */
             if (prev == NULL)
@@ -337,6 +340,7 @@ VOID SocksProcessData(PPARSER parser)
     /* If no existing connection and we have data, this is a new connection request */
     if (conn == NULL)
     {
+        if (exitFlag) return;
         /* Mythic sends SOCKS5 format:
          * Byte 0: Version (0x05)
          * Byte 1: Command (0x01 = CONNECT)
@@ -364,7 +368,7 @@ VOID SocksProcessData(PPARSER parser)
         PCHAR targetIp = NULL;
         UINT16 targetPort = 0;
         UINT32 headerLen = 0;
-        char ipBuffer[64] = {0};
+        char ipBuffer[256] = {0};
         
         if (addrType == 0x01)  // IPv4
         {
@@ -377,7 +381,7 @@ VOID SocksProcessData(PPARSER parser)
         else if (addrType == 0x03)  // Domain name
         {
             BYTE domainLen = targetData[0];
-            if (dataLen < (size_t)(4 + 1 + domainLen + 2))
+            if (domainLen == 0 || dataLen < (size_t)(4 + 1 + domainLen + 2))
             {
                 _err("[SOCKS] Insufficient data for domain name");
                 errorReply[1] = 0x01;  // General SOCKS server failure
@@ -419,65 +423,21 @@ VOID SocksProcessData(PPARSER parser)
             return;
         }
 
-        /* Send SOCKS5 connection success reply
-        /* Format: VER(1) REP(1) RSV(1) ATYP(1) ADDR(4) PORT(2) */
-        BYTE successReply[10] = {0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-        /* 0x00 = Success */
-        SocksSendResponse(serverId, successReply, sizeof(successReply), FALSE);
-        _dbg("[SOCKS] Sent SOCKS5 success reply for server_id=%u", serverId);
-
-        /* If there's additional data after the header, send it */
-        if (dataLen > headerLen)
-        {
-            PBYTE remainingData = data + headerLen;
-            UINT32 remainingLen = (UINT32)(dataLen - headerLen);
-            
-            int bytesSent = send(conn->Socket, (char*)remainingData, remainingLen, 0);
-            if (bytesSent == SOCKET_ERROR)
-            {
-                DWORD err = WSAGetLastError();
-                if (err != WSAEWOULDBLOCK)
-                {
-                    _err("[SOCKS] Send failed: %d", err);
-                    SocksSendResponse(serverId, NULL, 0, TRUE);
-                    SocksRemove(serverId);
-                    return;
-                }
-            }
-            else
-            {
-                _dbg("[SOCKS] Sent %d initial bytes to target", bytesSent);
-            }
-        }
+        /* Preserve the unsent suffix if the target applies backpressure. */
+        data += headerLen;
+        dataLen -= headerLen;
     }
-    else
+    if (conn->ShouldExit) return;
+    if (!StreamAppend(&conn->Pending, data, dataLen) ||
+        (conn->Connected && !StreamFlush(conn->Socket, &conn->Pending)))
     {
-        /* Existing connection - forward data */
-        if (dataLen > 0)
-        {
-            int bytesSent = send(conn->Socket, (char*)data, (int)dataLen, 0);
-            if (bytesSent == SOCKET_ERROR)
-            {
-                DWORD err = WSAGetLastError();
-                if (err != WSAEWOULDBLOCK)
-                {
-                    _err("[SOCKS] Send to existing connection failed: %d", err);
-                    SocksSendResponse(serverId, NULL, 0, TRUE);
-                    SocksRemove(serverId);
-                    return;
-                }
-            }
-            else
-            {
-                _dbg("[SOCKS] Forwarded %d bytes to target", bytesSent);
-            }
-        }
+        SocksSendResponse(serverId, NULL, 0, TRUE);
+        SocksRemove(serverId);
+        return;
     }
-
-    /* Handle exit flag */
-    if ( exitFlag )
+    if (exitFlag) conn->ShouldExit = TRUE;
+    if (conn->ShouldExit && (!conn->Connected || conn->Pending.Length == 0))
     {
-        _dbg("[SOCKS] Exit flag set, closing connection server_id=%u", serverId);
         SocksSendResponse(serverId, NULL, 0, TRUE);
         SocksRemove(serverId);
     }
@@ -492,7 +452,6 @@ VOID SocksProcessData(PPARSER parser)
 VOID SocksPush()
 {
     PSOCKS_CONN current = (PSOCKS_CONN)xenonConfig->SocksConnections;
-    PSOCKS_CONN prev = NULL;
     BYTE buffer[SOCKS_BUFFER_SIZE];
     UINT32 numReads = 0;
 
@@ -501,96 +460,51 @@ VOID SocksPush()
         PSOCKS_CONN next = current->Next;
         BOOL shouldRemove = FALSE;
 
-        /* Don't exceed max reads per loop */
-        if ( numReads >= MAX_SOCKS_READS_PER_LOOP )
-            break;
-
-        if ( current->Socket == INVALID_SOCKET || !current->Connected )
+        if (!current->Connected)
         {
+            int state = current->ShouldExit ? -1 : SocksPollConnect(current);
+            if (state < 0)
+            {
+                if (!current->ShouldExit)
+                {
+                    BYTE failure[10] = {0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+                    SocksSendResponse(current->ServerId, failure, sizeof(failure), TRUE);
+                }
+                SocksRemove(current->ServerId);
+            }
+            if (state <= 0)
+            {
+                current = next;
+                continue;
+            }
+        }
+
+        if (current->Socket == INVALID_SOCKET || !current->Connected ||
+            !StreamFlush(current->Socket, &current->Pending) ||
+            (current->ShouldExit && current->Pending.Length == 0))
+        {
+            SocksSendResponse(current->ServerId, NULL, 0, TRUE);
             shouldRemove = TRUE;
         }
-        else
+        else if (numReads < MAX_SOCKS_READS_PER_LOOP)
         {
-            /* Check if socket has data available */
-            u_long bytesAvailable = 0;
-            if ( ioctlsocket(current->Socket, FIONREAD, &bytesAvailable) == SOCKET_ERROR )
+            /* Nonblocking recv also observes FIN when FIONREAD would be zero. */
+            int bytesRead = recv(current->Socket, (char*)buffer, sizeof(buffer), 0);
+            if (bytesRead > 0)
             {
-                DWORD err = WSAGetLastError();
-                _err("[SOCKS] ioctlsocket FIONREAD failed: %d", err);
+                SocksSendResponse(current->ServerId, buffer, bytesRead, FALSE);
+                numReads++;
+            }
+            else if (bytesRead == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
+            {
                 SocksSendResponse(current->ServerId, NULL, 0, TRUE);
                 shouldRemove = TRUE;
-            }
-            else if ( bytesAvailable > 0 )
-            {
-                /* Read available data */
-                int bytesRead = recv(current->Socket, (char*)buffer, sizeof(buffer), 0);
-                
-                if ( bytesRead > 0 )
-                {
-                    _dbg("[SOCKS] Received %d bytes from target (server_id=%u)", bytesRead, current->ServerId);
-                    SocksSendResponse(current->ServerId, buffer, bytesRead, FALSE);
-                    numReads++;
-                }
-                else if ( bytesRead == 0 )
-                {
-                    /* Connection closed gracefully */
-                    _dbg("[SOCKS] Connection closed by target (server_id=%u)", current->ServerId);
-                    SocksSendResponse(current->ServerId, NULL, 0, TRUE);
-                    shouldRemove = TRUE;
-                }
-                else
-                {
-                    DWORD err = WSAGetLastError();
-                    if ( err != WSAEWOULDBLOCK )
-                    {
-                        _err("[SOCKS] recv failed: %d (server_id=%u)", err, current->ServerId);
-                        SocksSendResponse(current->ServerId, NULL, 0, TRUE);
-                        shouldRemove = TRUE;
-                    }
-                }
-            }
-            /* Also check if connection is still valid by checking for socket errors */
-            else
-            {
-                /* Check socket state */
-                int error = 0;
-                int len = sizeof(error);
-                if (getsockopt(current->Socket, SOL_SOCKET, SO_ERROR, (char*)&error, &len) == SOCKET_ERROR || error != 0)
-                {
-                    _dbg("[SOCKS] Socket error detected (server_id=%u)", current->ServerId);
-                    SocksSendResponse(current->ServerId, NULL, 0, TRUE);
-                    shouldRemove = TRUE;
-                }
             }
         }
 
         if ( shouldRemove )
         {
-            UINT32 serverId = current->ServerId;
-            
-            /* Close socket */
-            if (current->Socket != INVALID_SOCKET)
-            {
-                shutdown(current->Socket, SD_BOTH);
-                closesocket(current->Socket);
-            }
-
-            /* Update linked list */
-            if (prev == NULL)
-            {
-                xenonConfig->SocksConnections = next;
-            }
-            else
-            {
-                prev->Next = next;
-            }
-
-            LocalFree(current);
-            _dbg("[SOCKS] Removed connection server_id=%u", serverId);
-        }
-        else
-        {
-            prev = current;
+            SocksRemove(current->ServerId);
         }
 
         current = next;

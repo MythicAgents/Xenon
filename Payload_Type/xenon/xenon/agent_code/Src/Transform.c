@@ -9,6 +9,7 @@
 #ifdef HTTPX_TRANSPORT
 #include "Parser.h"
 #include "Utils.h"
+#include <limits.h>
 
 // Message transformations
 #define TRANSFORM_NONE 0x0
@@ -352,11 +353,19 @@ BOOL TransformReverse(char* recoverable, DWORD recoverableLength, SIZE_T* recove
 
 #define MAX_RESPONSE_PROFILE 1024
 
+    /* Reverse transforms never expand the received body. The request-size
+     * setting is not a response limit: nested forwarding adds encoding layers. */
+    (void)maxGet;
+    if (recoveredDataLen) *recoveredDataLen = 0;
+    if (!recoverable || !recoveredDataLen || !resProfile ||
+        recoverableLength == 0 || recoverableLength > INT_MAX)
+        return FALSE;
+
     char* temp = malloc(recoverableLength);
 	if (temp == NULL)
 		return FALSE;
 
-    DWORD tempLen = recoverableLength;
+    const DWORD capacity = recoverableLength;
 
     PARSER parser;
     ParserDataParse(&parser, resProfile, MAX_RESPONSE_PROFILE);
@@ -375,7 +384,7 @@ BOOL TransformReverse(char* recoverable, DWORD recoverableLength, SIZE_T* recove
 
             recoverable[recoverableLength] = 0;
             
-            outlen = maxGet;
+            outlen = capacity;
             
             if ((status = base64_decode((const char*)recoverable, recoverableLength, temp, &outlen)) != 0) {
                 _err("base64_decode failed ERROR : %d", status);
@@ -401,7 +410,7 @@ BOOL TransformReverse(char* recoverable, DWORD recoverableLength, SIZE_T* recove
 
             recoverable[recoverableLength] = 0;
             
-            outlen = maxGet;
+            outlen = capacity;
 
             if ((status = base64url_decode((const char*)recoverable, recoverableLength, temp, &outlen)) != 0) {
                 _err("base64url_decode failed. ERROR : %d", status);
@@ -430,7 +439,7 @@ BOOL TransformReverse(char* recoverable, DWORD recoverableLength, SIZE_T* recove
             
             recoverable[recoverableLength] = 0;
             
-            if (!xor_encode((char*)recoverable, recoverableLength, value, len, temp)) {
+            if (len == 0 || !xor_encode((char*)recoverable, recoverableLength, value, len, temp)) {
                 _err("xor_encode transformation failed");
                 free(temp);
                 return FALSE;
@@ -452,7 +461,7 @@ BOOL TransformReverse(char* recoverable, DWORD recoverableLength, SIZE_T* recove
             // _dbg("[TRANSFORM_NETBIOS] Reversing...%d bytes", recoverableLength);
 
             recoverable[recoverableLength] = 0;
-            recoverableLength = from_netbios(step == TRANSFORM_NETBIOSU ? 'A' : 'a', recoverable, recoverableLength, temp, maxGet);
+            recoverableLength = from_netbios(step == TRANSFORM_NETBIOSU ? 'A' : 'a', recoverable, recoverableLength, temp, capacity);
 
             if (recoverableLength == 0)
             {
@@ -486,12 +495,12 @@ BOOL TransformReverse(char* recoverable, DWORD recoverableLength, SIZE_T* recove
             //_dbg("[TRANSFORM_APPEND] Reversing...");
             
             UINT32 len = ParserGetInt32(&parser);
-            recoverableLength -= len;
-            if (recoverableLength <= 0)
+            if (len >= recoverableLength)
             {
                 free(temp);
                 return FALSE;
             }
+            recoverableLength -= len;
 
             break;
         }

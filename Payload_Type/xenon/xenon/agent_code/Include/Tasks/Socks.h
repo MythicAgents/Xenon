@@ -6,12 +6,16 @@
 #include <winsock2.h>
 #include "Parser.h"
 #include "Config.h"
+#include "StreamQueue.h"
 
 #ifdef INCLUDE_CMD_SOCKS
 
 #define MAX_SOCKS_READS_PER_LOOP    30      
 #define SOCKS_BUFFER_SIZE           65535   // 64kb
-#define SOCKS_CONNECT_TIMEOUT_SEC   5       // Seconds
+#define SOCKS_DNS_TIMEOUT_SEC       5       // DNS phase, seconds
+#define SOCKS_CONNECT_TIMEOUT_SEC   15      // TCP phase, seconds
+#define SOCKS_MAX_RESOLVERS         16      // Includes cancelled queries awaiting completion
+#define SOCKS_MAX_CONNECTING        64      // DNS and TCP handshakes, excluding established streams
 
 // Linked-list for SOCKS connections
 typedef struct _SOCKS_CONN {
@@ -19,6 +23,11 @@ typedef struct _SOCKS_CONN {
     SOCKET  Socket;             // TCP socket to target
     BOOL    Connected;          // Is connection active
     BOOL    ShouldExit;         // Should close after current data
+    BOOL    Connecting;         // Nonblocking TCP connect is pending
+    DWORD   ConnectStarted;     // GetTickCount at the start of the current DNS or TCP phase
+    UINT16  TargetPort;
+    PVOID   Resolver;           // Owned until asynchronous DNS completion
+    STREAM_QUEUE Pending;      // Bytes waiting for the target socket
     struct _SOCKS_CONN* Next;   // Linked list pointer
 } SOCKS_CONN, *PSOCKS_CONN;
 
