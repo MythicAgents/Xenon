@@ -307,6 +307,7 @@ BOOL RportfwdStopListener(UINT32 port)
                 connPrev->Next = connNext;
             }
 
+            StreamClear(&conn->Pending);
             LocalFree(conn);
         }
         else
@@ -357,6 +358,7 @@ BOOL RportfwdRemove(UINT32 serverId)
                 prev->Next = current->Next;
             }
 
+            StreamClear(&current->Pending);
             LocalFree(current);
             return TRUE;
         }
@@ -536,29 +538,16 @@ VOID RportfwdProcessData(PPARSER parser)
         return;
     }
 
-    if (dataLen > 0)
+    if (!StreamAppend(&conn->Pending, data, dataLen) ||
+        !StreamFlush(conn->Socket, &conn->Pending))
     {
-        int bytesSent = send(conn->Socket, (char*)data, (int)dataLen, 0);
-        if (bytesSent == SOCKET_ERROR)
-        {
-            DWORD err = WSAGetLastError();
-            if (err != WSAEWOULDBLOCK)
-            {
-                _err("[RPORTFWD] Send failed: %d", err);
-                RportfwdSendResponse(serverId, conn->Port, NULL, 0, TRUE);
-                RportfwdRemove(serverId);
-                return;
-            }
-        }
-        else
-        {
-            _dbg("[RPORTFWD] Forwarded %d bytes to local client", bytesSent);
-        }
+        RportfwdSendResponse(serverId, conn->Port, NULL, 0, TRUE);
+        RportfwdRemove(serverId);
+        return;
     }
-
-    if (exitFlag)
+    if (exitFlag) conn->ShouldExit = TRUE;
+    if (conn->ShouldExit && conn->Pending.Length == 0)
     {
-        _dbg("[RPORTFWD] Exit flag set, closing connection server_id=%u", serverId);
         RportfwdSendResponse(serverId, conn->Port, NULL, 0, TRUE);
         RportfwdRemove(serverId);
     }
@@ -582,63 +571,25 @@ VOID RportfwdPush()
         PRPORTFWD_CONN next = current->Next;
         BOOL shouldRemove = FALSE;
 
-        if (numReads >= MAX_RPORTFWD_READS_PER_LOOP)
-            break;
-
-        if (current->Socket == INVALID_SOCKET || !current->Connected)
+        if (current->Socket == INVALID_SOCKET || !current->Connected ||
+            !StreamFlush(current->Socket, &current->Pending) ||
+            (current->ShouldExit && current->Pending.Length == 0))
         {
+            RportfwdSendResponse(current->ServerId, current->Port, NULL, 0, TRUE);
             shouldRemove = TRUE;
         }
-        else
+        else if (numReads < MAX_RPORTFWD_READS_PER_LOOP)
         {
-            u_long bytesAvailable = 0;
-
-            if (ioctlsocket(current->Socket, FIONREAD, &bytesAvailable) == SOCKET_ERROR)
+            int bytesRead = recv(current->Socket, (char*)buffer, sizeof(buffer), 0);
+            if (bytesRead > 0)
             {
-                DWORD err = WSAGetLastError();
-                _err("[RPORTFWD] ioctlsocket FIONREAD failed: %d", err);
+                RportfwdSendResponse(current->ServerId, current->Port, buffer, (UINT32)bytesRead, FALSE);
+                numReads++;
+            }
+            else if (bytesRead == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
+            {
                 RportfwdSendResponse(current->ServerId, current->Port, NULL, 0, TRUE);
                 shouldRemove = TRUE;
-            }
-            else if (bytesAvailable > 0)
-            {
-                int bytesRead = recv(current->Socket, (char*)buffer, sizeof(buffer), 0);
-
-                if (bytesRead > 0)
-                {
-                    _dbg("[RPORTFWD] Received %d bytes from local client (server_id=%u)",
-                         bytesRead, current->ServerId);
-                    RportfwdSendResponse(current->ServerId, current->Port, buffer, (UINT32)bytesRead, FALSE);
-                    numReads++;
-                }
-                else if (bytesRead == 0)
-                {
-                    _dbg("[RPORTFWD] Connection closed by local client (server_id=%u)", current->ServerId);
-                    RportfwdSendResponse(current->ServerId, current->Port, NULL, 0, TRUE);
-                    shouldRemove = TRUE;
-                }
-                else
-                {
-                    DWORD err = WSAGetLastError();
-                    if (err != WSAEWOULDBLOCK)
-                    {
-                        _err("[RPORTFWD] recv failed: %d (server_id=%u)", err, current->ServerId);
-                        RportfwdSendResponse(current->ServerId, current->Port, NULL, 0, TRUE);
-                        shouldRemove = TRUE;
-                    }
-                }
-            }
-            else
-            {
-                int error = 0;
-                int len = sizeof(error);
-
-                if (getsockopt(current->Socket, SOL_SOCKET, SO_ERROR, (char*)&error, &len) == SOCKET_ERROR || error != 0)
-                {
-                    _dbg("[RPORTFWD] Socket error detected (server_id=%u)", current->ServerId);
-                    RportfwdSendResponse(current->ServerId, current->Port, NULL, 0, TRUE);
-                    shouldRemove = TRUE;
-                }
             }
         }
 
@@ -661,6 +612,7 @@ VOID RportfwdPush()
                 prev->Next = next;
             }
 
+            StreamClear(&current->Pending);
             LocalFree(current);
             _dbg("[RPORTFWD] Removed connection server_id=%u", serverId);
         }
